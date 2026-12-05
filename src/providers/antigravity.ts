@@ -5,6 +5,7 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
+import tls from "node:tls";
 import { isShuttingDown, runCommand, safeEnv } from "../proc.js";
 import { maskEmail, redactJson } from "../redact.js";
 import { classifyWindow, clockFromSamples, type PriorWindow } from "../decision.js";
@@ -56,6 +57,60 @@ export function assessAgyIsolation(help: string): { ok: boolean; reason: string;
     return { ok: false, reason: `agy 帮助缺少调用级隔离参数：${missing.join("、")}`, extraArgs: [] };
   }
   return { ok: true, reason: "", extraArgs: [plugins!, mcp!, hooks!] };
+}
+
+/**
+ * agy 支持 --settings 时的单次会话隔离配置（不落盘）：
+ * 拒绝所有文件、命令、网络与 MCP 工具调用，关闭斜杠命令并禁止消耗 AI credits。
+ */
+export const AGY_ISOLATION_SETTINGS = JSON.stringify({
+  toolPermission: "strict",
+  allowNonWorkspaceAccess: false,
+  enableTerminalSandbox: true,
+  useG1Credits: false,
+  disableSlashCommands: true,
+  permissions: {
+    allow: [],
+    ask: [],
+    deny: [
+      "read_file(*)",
+      "write_file(*)",
+      "command(*)",
+      "read_url(*)",
+      "execute_url(*)",
+      "download_url(*)",
+      "mcp(*)",
+    ],
+  },
+});
+
+export function supportsAgySettingsIsolation(help: string): boolean {
+  const flags = extractHelpFlags(help);
+  return flags.has("--settings") && flags.has("--disable-slash-commands");
+}
+
+/** 使用 --settings 会话级隔离时，只需确认不存在钩子配置（工具与 MCP 已在会话级全部拒绝）。 */
+export function assessAgySettingsEnvironment(input: { pluginsJson: string; existingHookFiles: string[] }): { ok: boolean; reason: string } {
+  let plugins: AgyPluginEntry[];
+  try {
+    const parsed = JSON.parse(input.pluginsJson) as unknown;
+    if (!Array.isArray(parsed)) return { ok: false, reason: "agy plugin list 输出无法识别" };
+    plugins = parsed as AgyPluginEntry[];
+  } catch {
+    return { ok: false, reason: "agy plugin list 输出无法识别" };
+  }
+  if (input.existingHookFiles.length > 0) {
+    return { ok: false, reason: `存在 agy 钩子配置：${input.existingHookFiles.join("、")}` };
+  }
+  for (const plugin of plugins) {
+    if (plugin.enabled === false) continue;
+    const hooks = plugin.hooks;
+    const hasHooks = Array.isArray(hooks) ? hooks.length > 0 : Boolean(hooks);
+    if (hasHooks) {
+      return { ok: false, reason: `agy 插件 ${String(plugin.name || "未知")} 含有钩子配置` };
+    }
+  }
+  return { ok: true, reason: "" };
 }
 
 /**
@@ -129,6 +184,14 @@ function agyHookFiles(pluginsJson: string): string[] {
   return candidates.filter((file) => fs.existsSync(file));
 }
 
+async function checkAgySettingsHooks(agy: string, signal?: AbortSignal): Promise<{ ok: boolean; reason: string }> {
+  const plugins = await runCommand({ command: agy, args: ["plugin", "list", "--json"], timeoutMs: 20_000, env: safeEnv(), signal });
+  return assessAgySettingsEnvironment({
+    pluginsJson: plugins.stdout,
+    existingHookFiles: agyHookFiles(plugins.stdout),
+  });
+}
+
 async function checkAgyEnvironment(agy: string, signal?: AbortSignal): Promise<{ ok: boolean; reason: string }> {
   const plugins = await runCommand({ command: agy, args: ["plugin", "list", "--json"], timeoutMs: 20_000, env: safeEnv(), signal });
   const mcp = await runCommand({ command: agy, args: ["mcp", "list"], timeoutMs: 20_000, env: safeEnv(), signal });
@@ -140,18 +203,31 @@ async function checkAgyEnvironment(agy: string, signal?: AbortSignal): Promise<{
 }
 
 /**
- * 发送隔离：优先使用调用级隔离参数；agy 没有这些参数时，改为核对实际环境。
+ * 发送隔离：
+ * 1. 优先使用原生调用级禁用参数（plugins/mcp/hooks）；
+ * 2. 若支持 --settings + --disable-slash-commands，通过单次会话配置拒绝全部工具/MCP/AI credits，并核对无钩子文件；
+ * 3. 旧版 agy 回退到插件白名单与自配 MCP 环境检查。
  * fresh=false（读取额度时）复用 10 分钟内的环境检查结果；发送前总是重新检查。
  */
-let agyEnvCache: { at: number; result: { ok: boolean; reason: string } } | null = null;
+let agyEnvCache: { mode: "settings" | "legacy"; at: number; result: { ok: boolean; reason: string } } | null = null;
 export async function resolveAgyIsolation(agy: string | null | undefined, help: string, options: { fresh: boolean; signal?: AbortSignal }): Promise<{ ok: boolean; reason: string; extraArgs: string[] }> {
   const flags = assessAgyIsolation(help);
   if (flags.ok || !agy) return flags;
   const now = Date.now();
-  let env = !options.fresh && agyEnvCache && now - agyEnvCache.at < 10 * 60_000 ? agyEnvCache.result : null;
+  if (supportsAgySettingsIsolation(help)) {
+    let env = !options.fresh && agyEnvCache?.mode === "settings" && now - agyEnvCache.at < 10 * 60_000 ? agyEnvCache.result : null;
+    if (!env) {
+      env = await checkAgySettingsHooks(agy, options.signal);
+      if (!options.signal?.aborted) agyEnvCache = { mode: "settings", at: now, result: env };
+    }
+    return env.ok
+      ? { ok: true, reason: "", extraArgs: ["--settings", AGY_ISOLATION_SETTINGS] }
+      : { ok: false, reason: env.reason, extraArgs: [] };
+  }
+  let env = !options.fresh && agyEnvCache?.mode === "legacy" && now - agyEnvCache.at < 10 * 60_000 ? agyEnvCache.result : null;
   if (!env) {
     env = await checkAgyEnvironment(agy, options.signal);
-    if (!options.signal?.aborted) agyEnvCache = { at: now, result: env };
+    if (!options.signal?.aborted) agyEnvCache = { mode: "legacy", at: now, result: env };
   }
   return env.ok
     ? { ok: true, reason: "", extraArgs: [] }
@@ -204,7 +280,7 @@ export async function readAntigravity(options: {
 }): Promise<ProviderSnapshot | ProviderReadError> {
   if (options.signal?.aborted) return cancelledRead();
   const now = options.now ?? Date.now();
-  let endpoint = options.usageText ? null : detectEndpoint();
+  let endpoint = options.usageText ? null : await detectEndpoint(options.signal);
   let ownedStop: (() => void) | null = null;
   if (!endpoint && !options.usageText) {
     const owned = await startOwnedLanguageServer(options.signal);
@@ -559,7 +635,7 @@ async function startOwnedLanguageServer(signal?: AbortSignal): Promise<{ endpoin
       if (!child.pid || child.exitCode != null) break;
       try {
         const ports = execFileSync("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", String(child.pid)], { encoding: "utf8" });
-        const port = Number(ports.match(/:(\d+)\s+\(LISTEN\)/)?.[1]);
+        const port = await pickHttpsPort(extractListeningPorts(ports), signal, 1_500);
         if (port && !signal?.aborted) return { endpoint: { scheme: "https", port, csrf }, stop };
       } catch { /* 尚未监听 */ }
       await delay(200, signal);
@@ -574,7 +650,44 @@ async function startOwnedLanguageServer(signal?: AbortSignal): Promise<{ endpoin
   return null;
 }
 
-function detectEndpoint(): { scheme: "https" | "http"; port: number; csrf: string } | null {
+/** 从 lsof 输出中提取全部去重后的 TCP LISTEN 端口。 */
+export function extractListeningPorts(lsofOutput: string): number[] {
+  const seen = new Set<number>();
+  for (const match of lsofOutput.matchAll(/:(\d+)\s+\(LISTEN\)/g)) {
+    const port = Number(match[1]);
+    if (Number.isInteger(port) && port > 0 && port <= 65535) seen.add(port);
+  }
+  return [...seen];
+}
+
+function probeTlsPort(port: number, signal?: AbortSignal, timeoutMs = 1_500): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      socket.destroy();
+      resolve(ok);
+    };
+    const socket = tls.connect({ host: "127.0.0.1", port, rejectUnauthorized: false, timeout: timeoutMs }, () => finish(true));
+    const onAbort = () => finish(false);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    socket.on("error", () => finish(false));
+    socket.on("timeout", () => finish(false));
+  });
+}
+
+/** language_server 会同时监听 HTTP 与 HTTPS 端口，按实际 TLS 握手选出 HTTPS 端口。 */
+export async function pickHttpsPort(ports: number[], signal?: AbortSignal, timeoutMs = 1_500): Promise<number | null> {
+  if (ports.length === 0 || signal?.aborted) return null;
+  const results = await Promise.all(ports.map(async (port) => (await probeTlsPort(port, signal, timeoutMs)) ? port : null));
+  return results.find((port): port is number => port != null) ?? null;
+}
+
+async function detectEndpoint(signal?: AbortSignal): Promise<{ scheme: "https" | "http"; port: number; csrf: string } | null> {
+  if (signal?.aborted) return null;
   const text = execFileSync("/bin/ps", ["-ax", "-o", "pid=,command="], { encoding: "utf8" });
   const line = text.split("\n").find((item) => item.includes("language_server") && item.includes("--csrf_token") && item.toLowerCase().includes("antigravity"));
   if (!line) return null;
@@ -582,7 +695,7 @@ function detectEndpoint(): { scheme: "https" | "http"; port: number; csrf: strin
   const csrf = line.match(/--csrf_token(?:=|\s+)(\S+)/)?.[1];
   if (!pid || !csrf) return null;
   const ports = execFileSync("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", pid], { encoding: "utf8" });
-  const port = Number(ports.match(/:(\d+)\s+\(LISTEN\)/)?.[1]);
+  const port = await pickHttpsPort(extractListeningPorts(ports), signal, 1_500);
   if (!port) return null;
   return { scheme: "https", port, csrf };
 }
