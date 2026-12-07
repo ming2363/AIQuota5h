@@ -68,8 +68,10 @@ export function activatableWindowKeys(
     .map((window) => window.key);
 }
 
+export const CLAUDE_FLOOR_TOLERANCE_MS = 10 * 60_000 + PERIOD_PRECISION_MS;
+
 export function confirmsTask(
-  task: { window_key: string; old_ended_at: number; claimed_at?: number | null; updated_at: number; message_result?: string | null },
+  task: { provider?: string; window_key: string; old_ended_at: number; claimed_at?: number | null; updated_at: number; message_result?: string | null },
   window: WindowFact,
   now: number,
 ): boolean {
@@ -77,7 +79,9 @@ export function confirmsTask(
   if (window.key !== task.window_key || window.state !== "active" || window.resetAt == null || window.resetAt <= now) return false;
   const startedAt = window.resetAt - windowDurationMs(window.key);
   const sentAt = task.claimed_at ?? task.updated_at;
-  if (startedAt + PERIOD_PRECISION_MS < sentAt) return false;
+  // Claude 官方 5h 窗口起点会向下对齐到 10 分钟边界（如 07:26 发送 -> 07:20 起算、12:20 重置）
+  const floorTolerance = task.provider === "claude" ? CLAUDE_FLOOR_TOLERANCE_MS : PERIOD_PRECISION_MS;
+  if (startedAt + floorTolerance < sentAt) return false;
   if (startedAt > sentAt + CONFIRM_SLACK_MS) return false;
   if (startedAt + 120_000 < task.old_ended_at) return false;
   return true;

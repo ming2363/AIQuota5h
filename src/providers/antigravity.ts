@@ -688,16 +688,29 @@ export async function pickHttpsPort(ports: number[], signal?: AbortSignal, timeo
 
 async function detectEndpoint(signal?: AbortSignal): Promise<{ scheme: "https" | "http"; port: number; csrf: string } | null> {
   if (signal?.aborted) return null;
-  const text = execFileSync("/bin/ps", ["-ax", "-o", "pid=,command="], { encoding: "utf8" });
-  const line = text.split("\n").find((item) => item.includes("language_server") && item.includes("--csrf_token") && item.toLowerCase().includes("antigravity"));
-  if (!line) return null;
-  const pid = line.trim().split(/\s+/)[0];
-  const csrf = line.match(/--csrf_token(?:=|\s+)(\S+)/)?.[1];
-  if (!pid || !csrf) return null;
-  const ports = execFileSync("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", pid], { encoding: "utf8" });
-  const port = await pickHttpsPort(extractListeningPorts(ports), signal, 1_500);
-  if (!port) return null;
-  return { scheme: "https", port, csrf };
+  let text = "";
+  try {
+    text = execFileSync("/bin/ps", ["-ax", "-o", "pid=,command="], { encoding: "utf8" });
+  } catch {
+    return null;
+  }
+  const lines = text.split("\n").filter((item) => item.includes("language_server") && item.includes("--csrf_token") && item.toLowerCase().includes("antigravity"));
+  for (const line of lines) {
+    if (signal?.aborted) return null;
+    const pid = line.trim().split(/\s+/)[0];
+    const csrf = line.match(/--csrf_token(?:=|\s+)(\S+)/)?.[1];
+    if (!pid || !csrf) continue;
+    let ports = "";
+    try {
+      ports = execFileSync("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", pid], { encoding: "utf8" });
+    } catch {
+      // 瞬态子进程可能已退出或尚未监听端口，继续检查其他候选进程或交由自有进程兜底
+      continue;
+    }
+    const port = await pickHttpsPort(extractListeningPorts(ports), signal, 1_500);
+    if (port) return { scheme: "https", port, csrf };
+  }
+  return null;
 }
 
 export function callLs(endpoint: { scheme: "https" | "http"; port: number; csrf: string }, method: string, body: unknown, signal?: AbortSignal): Promise<any> {

@@ -242,3 +242,91 @@ test("Claude 发送前额度核对限流会暂缓，不误判账号变更或消�
   assert.equal(store.db.prepare("SELECT status FROM provider_reads ORDER BY id DESC LIMIT 1").get()?.status, "rate_limited");
   engine.stop();
 });
+
+test("Claude 最小激活后 utilization=0 且 resets_at 向下对齐 10 分钟边界时可立即确认并衔接下一轮", async (t) => {
+  const { dir } = fixture(t);
+  const store = new Store(path.join(dir, "state.sqlite"));
+  t.after(() => store.close());
+  const oldEnd = Date.parse("2026-12-06T22:50:00Z");
+  let now = oldEnd + GRACE_MS + 35 * 60_000; // 23:26:05Z（模拟 07:26 发送）
+  let currentUsage: Record<string, unknown> = USAGE;
+  let sends = 0;
+  const buildSnapshot = () => {
+    const snap = mapClaudeUsage(currentUsage, "official-account", "test", now, store.windowPriors("claude"));
+    snap.pools[0].billingSafety = "subscription_only";
+    return snap;
+  };
+  const engine = new Engine({
+    store,
+    now: () => now,
+    workDir: dir,
+    log: () => {},
+    read: async () => buildSnapshot(),
+    confirmAccount: async () => true,
+    send: async () => {
+      sends += 1;
+      // Claude 官方将 23:26:05Z 向下对齐到 23:20:00Z 起算，reset=04:20:00Z，utilization 仍为 0
+      currentUsage = {
+        ...USAGE,
+        five_hour: { utilization: 0, resets_at: "2026-12-07T04:20:00.000Z" },
+      };
+      return { outcome: "accepted", started: true, sessionId: `s-${sends}`, detail: "turn ok" };
+    },
+  });
+  // 先记录上一个已结束的活跃窗口边界
+  const prevActive = mapClaudeUsage(
+    { ...USAGE, five_hour: { utilization: 5, resets_at: new Date(oldEnd).toISOString() } },
+    "official-account",
+    "test",
+    oldEnd - 60_000,
+  );
+  prevActive.pools[0].billingSafety = "subscription_only";
+  engine.observe(prevActive);
+  // 满 65s 后激活第一次
+  engine.observe(buildSnapshot());
+  await engine.drain();
+  assert.equal(sends, 1);
+  // 紧接着读取到 utilization=0 + future resets_at（向下对齐 6 分钟）
+  now += 60_000;
+  const afterSend = buildSnapshot();
+  assert.equal(afterSend.pools[0].windows[0].state, "active");
+  engine.observe(afterSend);
+  const firstTask = store.recentTasks().find((row) => row.session_id === "s-1");
+  assert.equal(firstTask?.status, "confirmed", "Claude 向下对齐 10 分钟内的窗口应立即确认，不再卡成 stalled");
+
+  // 04:20:00Z 窗口到期满 65s（04:21:05Z）应立即开启下一轮，不必等 5h30m
+  now = Date.parse("2026-12-07T04:21:05.000Z");
+  currentUsage = USAGE;
+  engine.observe(buildSnapshot());
+  await engine.drain();
+  assert.equal(sends, 2, "上一轮窗口精准锚定 04:20:00Z，满 65 秒即启动下一轮");
+  engine.stop();
+});
+
+test("Claude due 探测有 30 秒节流保护，避免因高频触发打爆 429", async (t) => {
+  const { dir } = fixture(t);
+  const store = new Store(path.join(dir, "state.sqlite"));
+  t.after(() => store.close());
+  let now = NOW, reads = 0;
+  const reset = now + 150_000;
+  const engine = new Engine({
+    store,
+    now: () => now,
+    workDir: dir,
+    log: () => {},
+    read: async () => {
+      reads += 1;
+      return mapClaudeUsage({ ...USAGE, five_hour: { utilization: 10, resets_at: new Date(reset).toISOString() } }, "official-account", "test", now);
+    },
+    send: async () => { throw Error("must not send"); },
+  });
+  await engine.enqueue("claude", "startup");
+  assert.equal(reads, 1);
+  now += 5_000;
+  await engine.enqueue("claude", "due");
+  assert.equal(reads, 1, "30 秒内的 due 探测不应重复打 Claude 接口");
+  now += 30_000;
+  await engine.enqueue("claude", "due");
+  assert.equal(reads, 2);
+  engine.stop();
+});

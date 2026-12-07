@@ -85,7 +85,12 @@ export function mapClaudeUsage(usage: Record<string, unknown>, accountId: string
       && (item.state === "active" || item.preservedBoundary != null)) || null;
     const classified = classifyWindow({ key: meta.key, kind: meta.name, resetAt: Number.isFinite(reset) ? reset : null, durationMs: meta.duration,
       usedPercent: used, remainingFraction: used == null ? null : (100 - used) / 100, usageText: "", clock: Number.isFinite(reset) ? "anchored" : "absent", activationHint: source === "five_hour" ? "usage_started" : "auto_reset", sharesRequest: source === "five_hour" }, prior, now);
-    return [{ ...classified, remainingFraction: used == null ? null : (100 - used) / 100 } as WindowFact];
+    // Claude 未启动的 5h 窗口固定返回 resets_at=null；一旦返回未来 resets_at，即使极小请求四舍五入后 utilization=0 也代表窗口已启动
+    const claudeStarted = source === "five_hour" && Number.isFinite(reset) && reset > now && used === 0 && classified.state === "unknown" && classified.allowance === "allowed";
+    const resolved = claudeStarted
+      ? { ...classified, state: "active" as const, oldEndedAt: null, preservedBoundary: null, evidence: [...classified.evidence, "claude_anchored_future_reset_active"] }
+      : classified;
+    return [{ ...resolved, remainingFraction: used == null ? null : (100 - used) / 100 } as WindowFact];
   });
   if (!windows.length) throw new Error("Claude 官方接口没有返回可识别的额度窗口");
   return { provider: "claude", accountId, accountLabel: label, authMode: "claude-subscription-oauth", appCliConsistent: true,

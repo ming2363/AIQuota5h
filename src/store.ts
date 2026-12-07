@@ -412,7 +412,7 @@ export class Store {
       }
       for (const row of claimed) {
         this.db.prepare(
-          "UPDATE tasks SET status = 'in_flight', phase = 'claimed', attempt_count = attempt_count + 1, claimed_at = ?, updated_at = ?, retry_after = NULL WHERE id = ? AND status IN ('pending','deferred')",
+          "UPDATE tasks SET status = 'in_flight', phase = 'claimed', attempt_count = attempt_count + 1, claimed_at = ?, updated_at = ?, retry_after = NULL WHERE id = ? AND status IN ('pending','deferred','skipped')",
         ).run(now, now, row.id);
       }
       const fresh = claimed.map((row) => this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(row.id) as unknown as TaskRow);
@@ -518,7 +518,8 @@ export class Store {
   }
 }
 
-const RECOVERABLE = new Set(["refresh_failed", "paused", "provider_unavailable", "model_unavailable", "model_unknown", "rate_limited", "stale_authorization", "shutdown", "sample_pending"]);
+const RECOVERABLE = new Set(["refresh_failed", "paused", "provider_unavailable", "model_unavailable", "model_unknown", "rate_limited", "stale_authorization", "shutdown", "sample_pending", "activation_mode_unknown", "window_state_unknown"]);
+const LEGACY_SKIPPED_RECOVERABLE = new Set(["activation_mode_unknown", "window_state_unknown"]);
 const TEMPORARY_ATTEMPT_LIMIT = 3;
 
 function authorizationFingerprint(pool: PoolFact): string {
@@ -547,6 +548,11 @@ function exhaustedTemporary(row: TaskRow): boolean {
 
 function canReclaim(row: TaskRow, now: number, paused: boolean): boolean {
   if (row.status === "pending") return true;
+  const legacySkipped = row.status === "skipped"
+    && row.phase === "claimed"
+    && row.message_result === "not_sent"
+    && LEGACY_SKIPPED_RECOVERABLE.has(row.error_category || "");
+  if (legacySkipped) return true;
   if (row.status !== "deferred" || row.phase !== "claimed") return false;
   if (row.message_result && row.message_result !== "not_sent") return false;
   if (!RECOVERABLE.has(row.error_category || "")) return false;

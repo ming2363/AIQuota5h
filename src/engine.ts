@@ -68,15 +68,16 @@ export class Engine {
     return job;
   }
 
-  shouldProbeDue(now = this.deps.now()): boolean {
+  dueProviders(now = this.deps.now()): ProviderId[] {
     const tasks = this.deps.store.activationTasks();
     const windows = this.deps.store.allWindows();
-    return windows.some((window) => {
-      if (!this.deps.store.activating(window.provider, window.pool_id)) return false;
+    const due = new Set<ProviderId>();
+    for (const window of windows) {
+      if (!this.deps.store.activating(window.provider, window.pool_id)) continue;
       const expiredActive = window.activation_mode === "usage_started" && window.state === "active" && window.reset_at != null && window.reset_at + GRACE_MS <= now;
-      if (!expiredActive && (window.state !== "idle" || window.due_at == null || window.due_at > now)) return false;
+      if (!expiredActive && (window.state !== "idle" || window.due_at == null || window.due_at > now)) continue;
       const key = `${window.provider}:${window.account_id}:${window.pool_id}`;
-      if ((this.dueSuppressed.get(key) ?? 0) > now) return false;
+      if ((this.dueSuppressed.get(key) ?? 0) > now) continue;
       if (tasks.some((task) => {
         if (task.provider !== window.provider || task.account_id !== window.account_id || task.pool_id !== window.pool_id) return false;
         const observed = windows.find((item) => item.provider === task.provider && item.account_id === task.account_id && item.pool_id === task.pool_id && item.window_key === task.window_key);
@@ -84,9 +85,15 @@ export class Engine {
           key: observed.window_key, state: observed.state as WindowFact["state"], activationMode: observed.activation_mode as WindowFact["activationMode"],
           oldEndedAt: observed.old_ended_at, resetAt: observed.reset_at,
         } : undefined, [window.window_key], now);
-      })) return false;
-      return now >= this.retryAt(window.provider as ProviderId);
-    });
+      })) continue;
+      const provider = window.provider as ProviderId;
+      if (now >= this.retryAt(provider)) due.add(provider);
+    }
+    return [...due];
+  }
+
+  shouldProbeDue(now = this.deps.now()): boolean {
+    return this.dueProviders(now).length > 0;
   }
 
   private async runProvider(provider: ProviderId, reason: string): Promise<void> {
@@ -95,7 +102,7 @@ export class Engine {
     if (now < this.retryAt(provider)) return;
     const lastRead = Number(this.deps.store.getMeta(`lastReadOk:${provider}`) || "0");
     if ((reason === "refresh" || reason === "startup") && provider === "claude" && lastRead > 0 && now >= lastRead && now - lastRead < providerRefreshMs(provider)) return;
-    if (reason === "manual" && provider === "claude" && lastRead > 0 && now - lastRead < 30_000) return;
+    if ((reason === "manual" || reason === "due") && provider === "claude" && lastRead > 0 && now >= lastRead && now - lastRead < 30_000) return;
     if (this.deps.store.paused() && reason !== "startup" && reason !== "manual") {
       this.deps.log("info", `已暂停，跳过发送 (${reason})`, provider);
       return;
@@ -210,6 +217,8 @@ export class Engine {
     const targets = pool.windows.filter((window) => keys.includes(window.key));
     const claimed = this.deps.store.claim(pool, targets, this.deps.now());
     if (claimed.length === 0) {
+      // 领取失败后短时抑制 due 探测，避免每一秒反复读取同一周期陷入死循环
+      this.dueSuppressed.set(poolKey(pool), this.deps.now() + 60_000);
       // 不再静默放弃：领取失败时写明，避免“一直显示该激活却没有任何任务”无从排查
       const message = `${pool.poolId} 未能领取激活任务（${targets.map((window) => window.windowId).join("、")} 已有任务或仍受防重发保护），未发送`;
       this.deps.store.addEvent("warn", message, pool.provider);
@@ -621,7 +630,11 @@ function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 function isTemporaryUnsent(category: string): boolean {
-  return category === "model_unknown" || category === "model_unavailable" || /暂|unavailable|timeout/i.test(category);
+  return category === "model_unknown"
+    || category === "model_unavailable"
+    || category === "activation_mode_unknown"
+    || category === "window_state_unknown"
+    || /暂|unavailable|timeout/i.test(category);
 }
 
 function isError(value: ProviderSnapshot | ProviderReadError): value is ProviderReadError {

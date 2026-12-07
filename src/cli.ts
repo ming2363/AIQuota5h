@@ -135,7 +135,12 @@ async function daemon(): Promise<number> {
         manualRequest = null;
       });
     }
-    if (engine.shouldProbeDue()) void tick("due");
+    for (const provider of engine.dueProviders()) {
+      if (stopped) break;
+      void engine.enqueue(provider, "due").catch((error) => {
+        log.write("error", error instanceof Error ? error.message : String(error), provider);
+      });
+    }
   }, 1_000);
   await new Promise(() => undefined);
   return 0;

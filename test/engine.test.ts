@@ -376,3 +376,60 @@ test("连续两个未开始计时的周期都能激活：窗口编号随边界�
   assert.ok(!ids.includes("5h:unbounded"), "任务不再使用占位窗口编号");
   ctx.store.close();
 });
+
+test("最终复核遇瞬态 activation_mode_unknown 暂缓重试而非永久 skipped，历史残留也可自动恢复", async () => {
+  const ctx = setup();
+  const t0 = 10_000_000_000;
+  const oldEnd = t0 - 120_000;
+  ctx.setNow(t0);
+  const idleSnap = snapshot([idleWindow(oldEnd)], t0);
+  const modeUnknownSnap = snapshot([{ ...idleWindow(oldEnd), activationMode: "unknown" }], t0);
+  // 第一次最终复核遇到瞬态 activation_mode_unknown
+  ctx.setSnapshot(modeUnknownSnap);
+  ctx.engine.observe(idleSnap);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const row = ctx.store.recentTasks()[0];
+  assert.equal(row?.status, "deferred");
+  assert.equal(row?.error_category, "activation_mode_unknown");
+  assert.equal(ctx.sends.length, 0);
+
+  // 60 秒退避后采样恢复，应可重新领取并成功发送
+  ctx.setNow(t0 + 61_000);
+  const recoveredSnap = snapshot([idleWindow(oldEnd)], t0 + 61_000);
+  ctx.setSnapshot(recoveredSnap);
+  ctx.engine.observe(recoveredSnap);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(ctx.sends.length, 1, "瞬态 activation_mode_unknown 恢复后应正常激活");
+
+  // 验证历史残留的 skipped + not_sent + activation_mode_unknown 记录也能解套
+  const ctx2 = setup();
+  const legacyTime = t0 + 10_000_000;
+  ctx2.setNow(legacyTime);
+  const legacySnap = snapshot([idleWindow(legacyTime - 120_000)], legacyTime);
+  const [legacyTask] = ctx2.store.claim(legacySnap.pools[0], legacySnap.pools[0].windows, legacyTime);
+  ctx2.store.updateTasks([legacyTask.id], { status: "skipped", error_category: "activation_mode_unknown", message_result: "not_sent" }, legacyTime);
+  ctx2.store.setPhase([legacyTask.id], "claimed", legacyTime);
+  ctx2.setSnapshot(legacySnap);
+  ctx2.engine.observe(legacySnap);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(ctx2.sends.length, 1, "历史残留的未发送 activation_mode_unknown skipped 任务应可解套");
+  ctx2.store.close();
+  ctx.store.close();
+});
+
+test("dueProviders 仅返回真正到期的渠道，领取失败时自动短时抑制避免每秒死循环", async () => {
+  const ctx = setup();
+  const t0 = 10_000_000_000;
+  const oldEnd = t0 - 120_000;
+  ctx.setNow(t0);
+  const idleSnap = snapshot([idleWindow(oldEnd)], t0);
+  // 模拟一个已永久 skipped（例如 billing_safety_unknown）占住该周期
+  const [locked] = ctx.store.claim(idleSnap.pools[0], idleSnap.pools[0].windows, t0 - 10_000);
+  ctx.store.updateTasks([locked.id], { status: "skipped", error_category: "billing_safety_unknown", message_result: "not_sent" }, t0 - 10_000);
+  ctx.setSnapshot(idleSnap);
+  ctx.engine.observe(idleSnap);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual(ctx.engine.dueProviders(t0 + 1_000), [], "领取失败后 60 秒内应抑制 due 探测，不陷入死循环");
+  assert.equal(ctx.engine.shouldProbeDue(t0 + 1_000), false);
+  ctx.store.close();
+});
